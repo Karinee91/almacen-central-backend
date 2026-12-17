@@ -8,3 +8,4 @@ pyjwt
 pypdf
 python-multipart
 python-dotenv
+psycopg[binary]
