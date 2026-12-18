@@ -37,7 +37,7 @@ JWT_SECRET = os.getenv("JWT_SECRET", "clave_secreta_erp_local_2026")
 
 
 def actualizar_esquema_db(db: Session):
-    """Agrega columnas nuevas en PostgreSQL si las tablas ya existían previamente."""
+    """Agrega columnas nuevas y la tabla historial_bajas en PostgreSQL si aún no existen."""
     sentencias = [
         "ALTER TABLE ordenes_compra ADD COLUMN IF NOT EXISTS regimen_proveedor VARCHAR(40) DEFAULT 'GENERAL_PM'",
         "ALTER TABLE ordenes_compra ADD COLUMN IF NOT EXISTS tipo_operacion VARCHAR(30) DEFAULT 'MERCANCIA'",
@@ -45,13 +45,31 @@ def actualizar_esquema_db(db: Session):
         "ALTER TABLE ordenes_compra ADD COLUMN IF NOT EXISTS retencion_isr FLOAT DEFAULT 0.0",
         "ALTER TABLE ordenes_compra ADD COLUMN IF NOT EXISTS retencion_iva FLOAT DEFAULT 0.0",
         "ALTER TABLE ordenes_compra ADD COLUMN IF NOT EXISTS neto_a_pagar FLOAT DEFAULT 0.0",
+        "ALTER TABLE articulos ADD COLUMN IF NOT EXISTS activo BOOLEAN DEFAULT TRUE",
+        "ALTER TABLE articulos ALTER COLUMN stock_actual TYPE DOUBLE PRECISION USING stock_actual::double precision",
+        "ALTER TABLE articulos ALTER COLUMN stock_minimo TYPE DOUBLE PRECISION USING stock_minimo::double precision",
+        """
+        CREATE TABLE IF NOT EXISTS historial_bajas (
+            id VARCHAR(80) PRIMARY KEY,
+            sku VARCHAR(120) NOT NULL,
+            descripcion VARCHAR(255) NOT NULL,
+            stock_al_momento DOUBLE PRECISION DEFAULT 0.0,
+            motivo TEXT NOT NULL,
+            solicitado_por VARCHAR(150) NOT NULL,
+            fecha_solicitud VARCHAR(40) NOT NULL,
+            estatus VARCHAR(30) DEFAULT 'PENDIENTE',
+            autorizado_por VARCHAR(150),
+            fecha_autorizacion VARCHAR(40),
+            comentario_resolucion TEXT
+        )
+        """,
     ]
     for sql in sentencias:
         try:
             db.execute(text(sql))
+            db.commit()
         except Exception:
             db.rollback()
-    db.commit()
 
 
 def asegurar_datos_iniciales(db: Session):
@@ -319,8 +337,8 @@ class ArticuloCreate(BaseModel):
     claveUnidadEsperada: str = "H87"
     tasaIvaEsperada: float = 0.16
     tasaIepsEsperada: float = 0.0
-    stockActual: int = 0
-    stockMinimo: int = 5
+    stockActual: float = 0.0
+    stockMinimo: float = 0.0
     ubicacionDefault: str = "Almacén General"
     requiereCaducidad: bool = False
     ultimoPrecio: float = 0.0
@@ -333,6 +351,21 @@ class ArticuloLoteRequest(BaseModel):
 class FusionarArticuloRequest(BaseModel):
     skuOrigen: str
     skuDestino: str
+
+
+class SolicitarBajaRequest(BaseModel):
+    motivo: str
+    solicitadoPor: str
+
+
+class ResolverBajaRequest(BaseModel):
+    autorizadoPor: str
+    comentario: Optional[str] = ""
+
+
+class ReactivarArticuloRequest(BaseModel):
+    reactivadoPor: str
+    motivo: Optional[str] = "Reactivación autorizada"
 
 
 class ProveedorCreate(BaseModel):
@@ -389,7 +422,7 @@ class AutorizarOrdenRequest(BaseModel):
 
 class PartidaRecepcionIn(BaseModel):
     sku: str
-    cantidadRecibida: int
+    cantidadRecibida: float
     precioFinalUnitario: float
     ubicacionDestino: str
 
@@ -756,26 +789,230 @@ def eliminar_categoria_sat(cat_id: str, db: Session = Depends(get_db)):
 
 
 @app.get("/articulos")
-def listar_articulos(db: Session = Depends(get_db)):
+def listar_articulos(incluir_inactivos: bool = False, db: Session = Depends(get_db)):
     arts = db.query(models.Articulo).all()
+    estados_rows = db.execute(text("SELECT sku, COALESCE(activo, TRUE) FROM articulos")).fetchall()
+    activos_map = {r[0]: bool(r[1]) for r in estados_rows}
+
+    pendientes_rows = db.execute(
+        text("SELECT sku FROM historial_bajas WHERE estatus = 'PENDIENTE'")
+    ).fetchall()
+    bajas_pendientes = {r[0] for r in pendientes_rows}
+
+    resultado = []
+    for a in arts:
+        es_activo = activos_map.get(a.sku, True)
+        if not incluir_inactivos and not es_activo:
+            continue
+        resultado.append(
+            {
+                "sku": a.sku,
+                "descripcion": a.descripcion,
+                "marca": a.marca,
+                "empaque": a.empaque,
+                "claveSatEsperada": a.clave_sat_esperada,
+                "claveUnidadEsperada": a.clave_unidad_esperada,
+                "tasaIvaEsperada": a.tasa_iva_esperada,
+                "tasaIepsEsperada": a.tasa_ieps_esperada,
+                "stockActual": a.stock_actual,
+                "stockMinimo": a.stock_minimo,
+                "ubicacionDefault": a.ubicacion_default,
+                "requiereCaducidad": a.requiere_caducidad,
+                "activo": es_activo,
+                "bajaPendiente": a.sku in bajas_pendientes,
+                "historialPrecios": obtener_historial_90_dias(db, a),
+            }
+        )
+    return resultado
+
+
+@app.get("/articulos/bajas/historico")
+def listar_historico_bajas(db: Session = Depends(get_db)):
+    rows = db.execute(
+        text(
+            """
+            SELECT id, sku, descripcion, stock_al_momento, motivo,
+                   solicitado_por, fecha_solicitud, estatus,
+                   autorizado_por, fecha_autorizacion, comentario_resolucion
+            FROM historial_bajas
+            ORDER BY id DESC
+            """
+        )
+    ).fetchall()
     return [
         {
-            "sku": a.sku,
-            "descripcion": a.descripcion,
-            "marca": a.marca,
-            "empaque": a.empaque,
-            "claveSatEsperada": a.clave_sat_esperada,
-            "claveUnidadEsperada": a.clave_unidad_esperada,
-            "tasaIvaEsperada": a.tasa_iva_esperada,
-            "tasaIepsEsperada": a.tasa_ieps_esperada,
-            "stockActual": a.stock_actual,
-            "stockMinimo": a.stock_minimo,
-            "ubicacionDefault": a.ubicacion_default,
-            "requiereCaducidad": a.requiere_caducidad,
-            "historialPrecios": obtener_historial_90_dias(db, a),
+            "id": r[0],
+            "sku": r[1],
+            "descripcion": r[2],
+            "stockAlMomento": r[3],
+            "motivo": r[4],
+            "solicitadoPor": r[5],
+            "fechaSolicitud": r[6],
+            "estatus": r[7],
+            "autorizadoPor": r[8],
+            "fechaAutorizacion": r[9],
+            "comentarioResolucion": r[10] or "",
         }
-        for a in arts
+        for r in rows
     ]
+
+
+@app.post("/articulos/{sku}/solicitar-baja")
+def solicitar_baja_articulo(sku: str, payload: SolicitarBajaRequest, db: Session = Depends(get_db)):
+    sku_limpio = sku.strip().upper()
+    art = db.query(models.Articulo).filter(models.Articulo.sku == sku_limpio).first()
+    if not art:
+        raise HTTPException(status_code=404, detail="Artículo no encontrado.")
+
+    if not payload.motivo.strip():
+        raise HTTPException(status_code=400, detail="Debes escribir el motivo de la baja.")
+
+    ya_pendiente = db.execute(
+        text("SELECT id FROM historial_bajas WHERE sku = :sku AND estatus = 'PENDIENTE'"),
+        {"sku": sku_limpio},
+    ).fetchone()
+    if ya_pendiente:
+        raise HTTPException(status_code=400, detail="Este artículo ya tiene una solicitud de baja pendiente.")
+
+    baja_id = f"baja-{int(time.time() * 1000)}"
+    ahora = datetime.now().strftime("%d/%m/%Y %H:%M")
+
+    db.execute(
+        text(
+            """
+            INSERT INTO historial_bajas (
+                id, sku, descripcion, stock_al_momento, motivo,
+                solicitado_por, fecha_solicitud, estatus
+            ) VALUES (
+                :id, :sku, :descripcion, :stock, :motivo,
+                :solicitado_por, :fecha_solicitud, 'PENDIENTE'
+            )
+            """
+        ),
+        {
+            "id": baja_id,
+            "sku": art.sku,
+            "descripcion": art.descripcion,
+            "stock": float(art.stock_actual or 0.0),
+            "motivo": payload.motivo.strip(),
+            "solicitado_por": payload.solicitadoPor.strip(),
+            "fecha_solicitud": ahora,
+        },
+    )
+    db.commit()
+    return {"id": baja_id, "sku": art.sku, "estatus": "PENDIENTE", "fechaSolicitud": ahora}
+
+
+@app.patch("/articulos/bajas/{baja_id}/autorizar")
+def autorizar_baja_articulo(baja_id: str, payload: ResolverBajaRequest, db: Session = Depends(get_db)):
+    row = db.execute(
+        text("SELECT id, sku, estatus FROM historial_bajas WHERE id = :id"),
+        {"id": baja_id},
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Solicitud de baja no encontrada.")
+    if row[2] != "PENDIENTE":
+        raise HTTPException(status_code=400, detail="Esta solicitud ya fue resuelta.")
+
+    ahora = datetime.now().strftime("%d/%m/%Y %H:%M")
+    db.execute(
+        text(
+            """
+            UPDATE historial_bajas
+            SET estatus = 'APROBADA',
+                autorizado_por = :autorizado_por,
+                fecha_autorizacion = :fecha_autorizacion,
+                comentario_resolucion = :comentario
+            WHERE id = :id
+            """
+        ),
+        {
+            "id": baja_id,
+            "autorizado_por": payload.autorizadoPor.strip(),
+            "fecha_autorizacion": ahora,
+            "comentario": (payload.comentario or "").strip(),
+        },
+    )
+    db.execute(
+        text("UPDATE articulos SET activo = FALSE WHERE sku = :sku"),
+        {"sku": row[1]},
+    )
+    db.commit()
+    return {"id": baja_id, "sku": row[1], "estatus": "APROBADA", "fechaAutorizacion": ahora}
+
+
+@app.patch("/articulos/bajas/{baja_id}/rechazar")
+def rechazar_baja_articulo(baja_id: str, payload: ResolverBajaRequest, db: Session = Depends(get_db)):
+    row = db.execute(
+        text("SELECT id, sku, estatus FROM historial_bajas WHERE id = :id"),
+        {"id": baja_id},
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Solicitud de baja no encontrada.")
+    if row[2] != "PENDIENTE":
+        raise HTTPException(status_code=400, detail="Esta solicitud ya fue resuelta.")
+
+    ahora = datetime.now().strftime("%d/%m/%Y %H:%M")
+    db.execute(
+        text(
+            """
+            UPDATE historial_bajas
+            SET estatus = 'RECHAZADA',
+                autorizado_por = :autorizado_por,
+                fecha_autorizacion = :fecha_autorizacion,
+                comentario_resolucion = :comentario
+            WHERE id = :id
+            """
+        ),
+        {
+            "id": baja_id,
+            "autorizado_por": payload.autorizadoPor.strip(),
+            "fecha_autorizacion": ahora,
+            "comentario": (payload.comentario or "").strip(),
+        },
+    )
+    db.commit()
+    return {"id": baja_id, "sku": row[1], "estatus": "RECHAZADA", "fechaAutorizacion": ahora}
+
+
+@app.patch("/articulos/{sku}/reactivar")
+def reactivar_articulo(sku: str, payload: ReactivarArticuloRequest, db: Session = Depends(get_db)):
+    sku_limpio = sku.strip().upper()
+    art = db.query(models.Articulo).filter(models.Articulo.sku == sku_limpio).first()
+    if not art:
+        raise HTTPException(status_code=404, detail="Artículo no encontrado.")
+
+    ahora = datetime.now().strftime("%d/%m/%Y %H:%M")
+    db.execute(
+        text("UPDATE articulos SET activo = TRUE WHERE sku = :sku"),
+        {"sku": sku_limpio},
+    )
+    db.execute(
+        text(
+            """
+            INSERT INTO historial_bajas (
+                id, sku, descripcion, stock_al_momento, motivo,
+                solicitado_por, fecha_solicitud, estatus,
+                autorizado_por, fecha_autorizacion, comentario_resolucion
+            ) VALUES (
+                :id, :sku, :descripcion, :stock, :motivo,
+                :usuario, :fecha, 'REACTIVADO',
+                :usuario, :fecha, 'Artículo vuelto a habilitar en catálogo activo.'
+            )
+            """
+        ),
+        {
+            "id": f"reac-{int(time.time() * 1000)}",
+            "sku": art.sku,
+            "descripcion": art.descripcion,
+            "stock": float(art.stock_actual or 0.0),
+            "motivo": (payload.motivo or "Reactivación autorizada").strip(),
+            "usuario": payload.reactivadoPor.strip(),
+            "fecha": ahora,
+        },
+    )
+    db.commit()
+    return {"ok": True, "sku": sku_limpio, "activo": True}
 
 
 @app.post("/articulos")
@@ -809,6 +1046,8 @@ def crear_articulo(payload: ArticuloCreate, db: Session = Depends(get_db)):
                 folio_referencia="ALTA_INICIAL",
             )
         )
+    db.commit()
+    db.execute(text("UPDATE articulos SET activo = TRUE WHERE sku = :sku"), {"sku": sku_limpio})
     db.commit()
     return {"sku": nuevo.sku, "descripcion": nuevo.descripcion}
 
@@ -889,12 +1128,10 @@ def fusionar_articulos(payload: FusionarArticuloRequest, db: Session = Depends(g
     if not art_orig or not art_dest:
         raise HTTPException(status_code=404, detail="Uno de los SKUs seleccionados ya no existe.")
 
-    # 1. Sumar stock del Almacén Central al SKU maestro
     art_dest.stock_actual = (art_dest.stock_actual or 0) + (art_orig.stock_actual or 0)
     if (not art_dest.ultimo_precio or art_dest.ultimo_precio <= 0) and art_orig.ultimo_precio > 0:
         art_dest.ultimo_precio = art_orig.ultimo_precio
 
-    # 2. Consolidar existencias por subalmacén/sede
     inventarios_orig = (
         db.query(models.InventarioSede)
         .filter(models.InventarioSede.sku == sku_orig)
@@ -915,7 +1152,6 @@ def fusionar_articulos(payload: FusionarArticuloRequest, db: Session = Depends(g
         else:
             inv_o.sku = sku_dest
 
-    # 3. Transferir historial de precios (90 días), requisiciones y órdenes de compra
     db.query(models.HistorialPrecio).filter(models.HistorialPrecio.sku == sku_orig).update(
         {"sku": sku_dest}, synchronize_session=False
     )
