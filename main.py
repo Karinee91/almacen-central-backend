@@ -63,6 +63,19 @@ def actualizar_esquema_db(db: Session):
             comentario_resolucion TEXT
         )
         """,
+        """
+        CREATE TABLE IF NOT EXISTS historial_usuarios (
+            id VARCHAR(80) PRIMARY KEY,
+            usuario_id VARCHAR(80) NOT NULL,
+            nombre VARCHAR(150) NOT NULL,
+            correo VARCHAR(150) NOT NULL,
+            rol_etiqueta VARCHAR(100),
+            accion VARCHAR(30) NOT NULL,
+            motivo TEXT,
+            realizado_por VARCHAR(150) NOT NULL,
+            fecha VARCHAR(40) NOT NULL
+        )
+        """,
     ]
     for sql in sentencias:
         try:
@@ -306,6 +319,10 @@ class UsuarioCreate(BaseModel):
     rolCodigo: str
     rolEtiqueta: str
     sedeId: Optional[str] = None
+
+class CambioEstadoUsuarioRequest(BaseModel):
+    motivo: Optional[str] = ""
+    realizadoPor: str = "Sistema"    
 
 
 class UsuarioUpdate(BaseModel):
@@ -705,26 +722,129 @@ def actualizar_usuario(usuario_id: str, payload: UsuarioUpdate, db: Session = De
     return {"id": user.id, "nombre": user.nombre, "correo": user.correo}
 
 
+@app.get("/usuarios/historial")
+def listar_historial_usuarios(db: Session = Depends(get_db)):
+    rows = db.execute(
+        text(
+            """
+            SELECT id, usuario_id, nombre, correo, rol_etiqueta,
+                   accion, motivo, realizado_por, fecha
+            FROM historial_usuarios
+            ORDER BY id DESC
+            """
+        )
+    ).fetchall()
+    return [
+        {
+            "id": r[0],
+            "usuarioId": r[1],
+            "nombre": r[2],
+            "correo": r[3],
+            "rolEtiqueta": r[4] or "",
+            "accion": r[5],
+            "motivo": r[6] or "",
+            "realizadoPor": r[7],
+            "fecha": r[8],
+        }
+        for r in rows
+    ]
+
+
 @app.patch("/usuarios/{usuario_id}/estado")
-def cambiar_estado_usuario(usuario_id: str, db: Session = Depends(get_db)):
+def cambiar_estado_usuario(
+    usuario_id: str,
+    payload: Optional[CambioEstadoUsuarioRequest] = None,
+    db: Session = Depends(get_db),
+):
     user = db.query(models.Usuario).filter(models.Usuario.id == usuario_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="Usuario no encontrado.")
     if user.es_principal:
-        raise HTTPException(status_code=400, detail="No se puede suspender al administrador principal.")
+        raise HTTPException(
+            status_code=400, detail="No se puede suspender al administrador principal."
+        )
 
     user.activo = not user.activo
+    accion = "REACTIVADO" if user.activo else "DESACTIVADO"
+    motivo = (
+        payload.motivo.strip()
+        if payload and payload.motivo
+        else ("Reactivación de acceso" if user.activo else "Desactivación de acceso")
+    )
+    realizado_por = (
+        payload.realizadoPor.strip()
+        if payload and payload.realizadoPor
+        else "Administrador Central"
+    )
+    ahora = datetime.now().strftime("%d/%m/%Y %H:%M")
+
+    db.execute(
+        text(
+            """
+            INSERT INTO historial_usuarios (
+                id, usuario_id, nombre, correo, rol_etiqueta,
+                accion, motivo, realizado_por, fecha
+            ) VALUES (
+                :id, :usuario_id, :nombre, :correo, :rol_etiqueta,
+                :accion, :motivo, :realizado_por, :fecha
+            )
+            """
+        ),
+        {
+            "id": f"husr-{int(time.time() * 1000)}",
+            "usuario_id": user.id,
+            "nombre": user.nombre,
+            "correo": user.correo,
+            "rol_etiqueta": user.rol_etiqueta,
+            "accion": accion,
+            "motivo": motivo,
+            "realizado_por": realizado_por,
+            "fecha": ahora,
+        },
+    )
     db.commit()
-    return {"id": user.id, "activo": user.activo}
+    return {"id": user.id, "activo": user.activo, "accion": accion, "fecha": ahora}
 
 
 @app.delete("/usuarios/{usuario_id}")
-def eliminar_usuario(usuario_id: str, db: Session = Depends(get_db)):
+def eliminar_usuario(
+    usuario_id: str,
+    motivo: str = "Baja definitiva / eliminación",
+    realizadoPor: str = "Administrador Central",
+    db: Session = Depends(get_db),
+):
     user = db.query(models.Usuario).filter(models.Usuario.id == usuario_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="Usuario no encontrado.")
     if user.es_principal:
-        raise HTTPException(status_code=400, detail="No se puede eliminar al administrador principal.")
+        raise HTTPException(
+            status_code=400, detail="No se puede eliminar al administrador principal."
+        )
+
+    ahora = datetime.now().strftime("%d/%m/%Y %H:%M")
+    db.execute(
+        text(
+            """
+            INSERT INTO historial_usuarios (
+                id, usuario_id, nombre, correo, rol_etiqueta,
+                accion, motivo, realizado_por, fecha
+            ) VALUES (
+                :id, :usuario_id, :nombre, :correo, :rol_etiqueta,
+                'ELIMINADO', :motivo, :realizado_por, :fecha
+            )
+            """
+        ),
+        {
+            "id": f"husr-{int(time.time() * 1000)}",
+            "usuario_id": user.id,
+            "nombre": user.nombre,
+            "correo": user.correo,
+            "rol_etiqueta": user.rol_etiqueta,
+            "motivo": motivo.strip() or "Baja definitiva / eliminación",
+            "realizado_por": realizadoPor.strip() or "Administrador Central",
+            "fecha": ahora,
+        },
+    )
 
     db.delete(user)
     db.commit()
